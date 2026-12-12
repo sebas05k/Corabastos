@@ -34,14 +34,21 @@ OUT_DIR_LOGS = BASE / "data" / "logs"
 START_2026   = date(2026, 1, 1)
 UA           = "Mozilla/5.0 (corabastos-crawler/2026-sqlite)"
 
-def siguiente_a_ultima_fecha() -> date:
-    """Día siguiente al último boletín guardado (evita revisar todo 2026 en cada corrida)."""
+DIAS_REVISION = 7   # cuántos días hacia atrás se vuelven a revisar en cada corrida
+PROBLEMAS: list = []  # PDFs que no se pudieron leer; hacen que la corrida termine en error
+
+def fecha_inicio_por_defecto() -> date:
+    """
+    Último boletín guardado menos DIAS_REVISION días. Volver atrás permite recoger un boletín
+    que Corabastos publicó tarde (cuando el del día siguiente ya estaba cargado) o que falló
+    una vez. Los días que ya están en la BD no se vuelven a descargar ni a insertar.
+    """
     if DB_PATH.exists():
         con = sqlite3.connect(DB_PATH)
         ultima = con.execute("SELECT MAX(fecha) FROM precios").fetchone()[0]
         con.close()
         if ultima:
-            return date.fromisoformat(ultima) + timedelta(days=1)
+            return max(START_2026, date.fromisoformat(ultima) - timedelta(days=DIAS_REVISION))
     return START_2026
 
 # ── URLs ──────────────────────────────────────────────────────────────────────
@@ -82,12 +89,15 @@ def run_download(start, end, sleep_min=0.3, sleep_max=0.9):
     OUT_DIR_PDFS.mkdir(parents=True, exist_ok=True)
     downloaded, missing, errors = [], [], []
     days = list(iter_days(start, end))
-    print(f"\n📥 Revisando {len(days)} días ({start} → {end})")
+    ya_en_db = get_fechas_en_db()
+    print(f"\n📥 Revisando {len(days)} días ({start} → {end}); {len(ya_en_db)} fechas ya están en la BD")
 
     for d in tqdm(days, desc="Descargando PDFs"):
         url      = url_for_day(d)
         out_path = OUT_DIR_PDFS / f"Boletin_diario_{d:%Y%m%d}.pdf"
 
+        if d.isoformat() in ya_en_db:
+            continue
         if out_path.exists() and out_path.stat().st_size > 10_000:
             continue
         if not head_exists(url):
@@ -303,9 +313,12 @@ def run_normalize(start: date, end: date):
         try:
             recs = extract_records(OUT_DIR_PDFS / fn, fecha)
             print(f"{fecha}: {len(recs)} registros")
+            if not recs:
+                PROBLEMAS.append(f"{fecha}: el PDF no produjo registros (¿cambió el formato?)")
             all_records.extend(recs)
         except Exception as e:
             print(f"\n  ⚠️  Error en {fn}: {e}")
+            PROBLEMAS.append(f"{fecha}: {e}")
 
     inserted = insert_records(all_records)
     print(f"✅ {inserted:,} filas insertadas en {DB_PATH.name}")
@@ -324,7 +337,7 @@ def main():
     args  = parse_args()
     OUT_DIR_LOGS.mkdir(parents=True, exist_ok=True)
 
-    start = date.fromisoformat(args.start) if args.start else siguiente_a_ultima_fecha()
+    start = date.fromisoformat(args.start) if args.start else fecha_inicio_por_defecto()
     end   = date.today()
 
     log = {
@@ -349,6 +362,13 @@ def main():
     with open(log_path, "w", encoding="utf-8") as f:
         json.dump(log, f, ensure_ascii=False, indent=2)
     print(f"\n📋 Log: {log_path}")
+
+    fallos = [f"descarga {e['date']}: {e['error']}" for e in log["errors"]] + PROBLEMAS
+    if fallos:
+        print("\n❌ Problemas en esta corrida:")
+        for f in fallos:
+            print("   -", f)
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

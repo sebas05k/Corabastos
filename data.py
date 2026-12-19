@@ -13,6 +13,7 @@ import os
 import sqlite3
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 RAIZ = Path(__file__).parent
@@ -111,6 +112,54 @@ def etiqueta_presentacion(fila: pd.Series) -> str:
     return " ".join(partes) or "(sin presentación)"
 
 
+# ── Precios atípicos ─────────────────────────────────────────────────────────
+# Los boletines a veces traen un precio por otra unidad (p. ej. por canastilla de ~22 kg en vez
+# de por kilo) o con un cero de más/de menos. Se MARCAN y se pueden ocultar; nunca se corrigen,
+# porque adivinar la unidad o el cero sería inventar un dato.
+VENTANA_ATIPICOS = 15    # boletines que forman la «vecindad» de cada precio
+MIN_OBS_ATIPICOS = 5     # mínimo de boletines vecinos para poder juzgar
+FACTOR_ATIPICO = 3.0     # atípico si es ≥ 3× o ≤ 1/3 de la mediana de su vecindad
+COLUMNAS_PRECIO = {"precio_extra": "extra", "precio_primera": "primera", "precio_unidad": "unidad"}
+
+
+def marcar_atipicos(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Añade atipico_extra / atipico_primera / atipico_unidad, atipico (cualquiera de las tres) y
+    tipico_unidad (mediana de la vecindad). df debe venir ordenado por fecha (y por nombre, si
+    trae varios productos). La mediana centrada de 15 boletines resiste varios días malos
+    seguidos y no marca un cambio de nivel sostenido ni una subida gradual como error.
+    """
+    out = df.copy()
+    claves = out["nombre"] if "nombre" in out.columns else pd.Series(0, index=out.index)
+    alguno = pd.Series(False, index=out.index)
+    for col, sufijo in COLUMNAS_PRECIO.items():
+        tipico = out.groupby(claves)[col].transform(
+            lambda x: x.rolling(VENTANA_ATIPICOS, center=True, min_periods=MIN_OBS_ATIPICOS).median()
+        )
+        es = ((out[col] >= FACTOR_ATIPICO * tipico) | (out[col] <= tipico / FACTOR_ATIPICO)) & out[col].notna()
+        out["atipico_" + sufijo] = es
+        alguno |= es
+        if sufijo == "unidad":
+            out["tipico_unidad"] = tipico
+    out["atipico"] = alguno
+    return out
+
+
+def _variacion(precio: pd.Series) -> pd.Series:
+    """% de cambio frente al boletín anterior CON precio (se salta los huecos)."""
+    v = precio.dropna()
+    return ((v / v.shift() - 1) * 100).reindex(precio.index)
+
+
+def sin_atipicos(df: pd.DataFrame) -> pd.DataFrame:
+    """Copia con los precios atípicos en blanco y la variación % recalculada sin ellos."""
+    out = df.copy()
+    for col, sufijo in COLUMNAS_PRECIO.items():
+        out.loc[out["atipico_" + sufijo], col] = np.nan
+    out["variacion_pct"] = _variacion(out["precio_unidad"])
+    return out
+
+
 # ── Series de precios ────────────────────────────────────────────────────────
 
 def serie_completa(
@@ -148,8 +197,8 @@ def serie_completa(
         tuple(params),
     )
     df["fecha"] = pd.to_datetime(df["fecha"])
-    df["variacion_pct"] = df["precio_unidad"].pct_change() * 100
-    return df
+    df["variacion_pct"] = _variacion(df["precio_unidad"])
+    return marcar_atipicos(df)
 
 
 def filtrar_anio(df: pd.DataFrame, anio: str | None) -> pd.DataFrame:
@@ -176,12 +225,16 @@ def tarjetas(df: pd.DataFrame) -> dict | None:
     """Indicadores de la cabecera: último precio, promedios y rango del año."""
     if df.empty:
         return None
-    ultimo = df.iloc[-1]
-    mes = df[df["fecha"].dt.to_period("M") == ultimo["fecha"].to_period("M")]
-    anio = df[df["fecha"].dt.year == ultimo["fecha"].year]
+    valido = df.dropna(subset=["precio_unidad"])
+    if valido.empty:
+        return None
+    ultimo = valido.iloc[-1]
+    mes = valido[valido["fecha"].dt.to_period("M") == ultimo["fecha"].to_period("M")]
+    anio = valido[valido["fecha"].dt.year == ultimo["fecha"].year]
     pct = ultimo["variacion_pct"]
     return {
-        "ultima_fecha": ultimo["fecha"].strftime("%Y-%m-%d"),
+        "ultima_fecha": df.iloc[-1]["fecha"].strftime("%Y-%m-%d"),
+        "fecha_ultimo_precio": ultimo["fecha"].strftime("%Y-%m-%d"),
         "ultimo_precio": float(ultimo["precio_unidad"]),
         "variacion_pct": None if pd.isna(pct) else float(pct),
         "tendencia_boletin": ultimo["variacion_raw"] or None,
@@ -194,29 +247,30 @@ def tarjetas(df: pd.DataFrame) -> dict | None:
 
 # ── Catálogo con estadísticas y resumen general ──────────────────────────────
 
-def catalogo_estadisticas() -> pd.DataFrame:
-    return consulta(
+def catalogo_estadisticas(excluir_atipicos: bool = True) -> pd.DataFrame:
+    base = consulta(
         """
-        WITH ultimo AS (
-            SELECT nombre, MAX(fecha) AS hasta FROM precios
-            WHERE precio_unidad IS NOT NULL GROUP BY nombre
-        )
-        SELECT
-            p.nombre, p.grupo, p.categoria,
-            COUNT(*)                        AS registros,
-            MIN(pr.fecha)                   AS desde,
-            u.hasta                         AS hasta,
-            MAX(CASE WHEN pr.fecha = u.hasta THEN pr.precio_unidad END) AS ultimo_precio,
-            ROUND(AVG(pr.precio_unidad), 0) AS precio_promedio,
-            MIN(pr.precio_unidad)           AS precio_min,
-            MAX(pr.precio_unidad)           AS precio_max
+        SELECT p.nombre, p.grupo, p.categoria, pr.fecha, pr.precio_extra, pr.precio_primera, pr.precio_unidad
         FROM productos p
-        JOIN precios pr ON pr.nombre = p.nombre AND pr.precio_unidad IS NOT NULL
-        JOIN ultimo  u  ON u.nombre  = p.nombre
-        GROUP BY p.nombre
-        ORDER BY p.nombre
+        JOIN precios pr ON pr.nombre = p.nombre
+        WHERE pr.precio_unidad IS NOT NULL
+        ORDER BY p.nombre, pr.fecha
         """
     )
+    base = marcar_atipicos(base)
+    uso = base[~base["atipico_unidad"]] if excluir_atipicos else base
+    todo = base.groupby("nombre").agg(
+        grupo=("grupo", "first"), categoria=("categoria", "first"),
+        registros=("fecha", "size"), desde=("fecha", "min"), hasta=("fecha", "max"),
+    )
+    precios = uso.groupby("nombre").agg(
+        ultimo_precio=("precio_unidad", "last"), precio_promedio=("precio_unidad", "mean"),
+        precio_min=("precio_unidad", "min"), precio_max=("precio_unidad", "max"),
+    )
+    out = todo.join(precios).reset_index()
+    out["precio_promedio"] = out["precio_promedio"].round(0)
+    return out[["nombre", "grupo", "categoria", "registros", "desde", "hasta",
+                "ultimo_precio", "precio_promedio", "precio_min", "precio_max"]]
 
 
 def resumen_general() -> dict:

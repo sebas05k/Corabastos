@@ -68,8 +68,8 @@ def _serie(v, nombre, presentacion, cantidad, unidad):
 
 
 @st.cache_data(show_spinner=False)
-def _catalogo(v):
-    return data.catalogo_estadisticas()
+def _catalogo(v, ocultar):
+    return data.catalogo_estadisticas(ocultar)
 
 
 @st.cache_data(show_spinner=False)
@@ -126,6 +126,13 @@ freq = st.sidebar.radio(
     "Frecuencia", list(data.FRECUENCIAS), format_func=data.FRECUENCIAS.get, horizontal=True
 )
 
+ocultar = st.sidebar.checkbox(
+    "Ocultar precios atípicos",
+    value=True,
+    help="Algunos boletines traen un precio por otra unidad (p. ej. canastilla en vez de kilo) "
+         "o con un cero de más. Se detectan comparando cada precio con los de sus días vecinos.",
+)
+
 # Presentación: solo aparece si el producto tiene más de una
 pres = _presentaciones(V, producto)
 f_pres = f_cant = f_uni = None
@@ -152,7 +159,8 @@ tab_dash, tab_cat, tab_res = st.tabs(["📈 Dashboard", "🥕 Catálogo", "📊 
 
 # ═════════════════════════════ Dashboard ═════════════════════════════════════
 def pintar_dashboard():
-    historial = _serie(V, producto, f_pres, f_cant, f_uni)
+    crudo = _serie(V, producto, f_pres, f_cant, f_uni)
+    historial = data.sin_atipicos(crudo) if ocultar else crudo
     vista = data.filtrar_anio(historial, anio)
 
     st.subheader(producto)
@@ -169,6 +177,8 @@ def pintar_dashboard():
         "Último precio",
         pesos(t["ultimo_precio"]),
         delta=(pct(t["variacion_pct"]) + " vs boletín anterior") if pct(t["variacion_pct"]) else None,
+        help=(f"Precio del boletín del {t['fecha_ultimo_precio']}: el del {t['ultima_fecha']} trae un dato dudoso"
+              if t["fecha_ultimo_precio"] != t["ultima_fecha"] else None),
     )
     c2.metric("Promedio del mes", pesos(t["promedio_mes"]), help="Mes del último boletín")
     c3.metric(
@@ -227,17 +237,45 @@ def pintar_dashboard():
             "aquí el porcentaje se calcula con los precios de cada boletín."
         )
 
+    # Aviso de datos dudosos (también visible en el celular, donde la barra lateral está oculta)
+    dudosos = data.filtrar_anio(crudo, anio)
+    dudosos = dudosos[dudosos["atipico"]]
+    if len(dudosos):
+        if ocultar:
+            st.caption(
+                f"⚠️ Se ocultaron {len(dudosos)} boletines con precios que parecen errores "
+                "(por ejemplo, un cambio de unidad o un cero de más). Puedes verlos abajo."
+            )
+        else:
+            st.caption(
+                f"⚠️ Estás viendo {len(dudosos)} boletines con precios que parecen errores. "
+                "Activa «Ocultar precios atípicos» en la barra lateral para quitarlos."
+            )
+        with st.expander("Ver boletines con datos dudosos"):
+            st.dataframe(
+                dudosos[["fecha", "precio_extra", "precio_primera", "precio_unidad", "tipico_unidad"]]
+                .assign(fecha=lambda d: d["fecha"].dt.strftime("%Y-%m-%d")),
+                hide_index=True,
+                column_config={
+                    "precio_extra": st.column_config.NumberColumn("Calidad extra", format="$%.0f"),
+                    "precio_primera": st.column_config.NumberColumn("Calidad primera", format="$%.0f"),
+                    "precio_unidad": st.column_config.NumberColumn("Precio unidad", format="$%.0f"),
+                    "tipico_unidad": st.column_config.NumberColumn("Valor típico de esos días", format="$%.0f"),
+                },
+            )
+
     # Tabla + descarga
     st.markdown("**Detalle**")
     if freq == "day":
-        tabla = vista[["fecha", "precio_extra", "precio_primera", "precio_unidad", "variacion_raw", "variacion_pct"]].copy()
+        tabla = vista[["fecha", "precio_extra", "precio_primera", "precio_unidad", "variacion_raw", "variacion_pct", "atipico"]].copy()
         tabla["fecha"] = tabla["fecha"].dt.strftime("%Y-%m-%d")
-        tabla = tabla.rename(columns={"variacion_raw": "tendencia"}).iloc[::-1]
+        tabla = tabla.rename(columns={"variacion_raw": "tendencia", "atipico": "dudoso"}).iloc[::-1]
         config = {
             "precio_extra": st.column_config.NumberColumn("Calidad extra", format="$%.0f"),
             "precio_primera": st.column_config.NumberColumn("Calidad primera", format="$%.0f"),
             "precio_unidad": st.column_config.NumberColumn("Precio unidad", format="$%.0f"),
             "variacion_pct": st.column_config.NumberColumn("Variación %", format="%.1f%%"),
+            "dudoso": st.column_config.CheckboxColumn("Dato dudoso"),
         }
     else:
         tabla = serie[["periodo", "promedio", "min", "max", "n"]].iloc[::-1]
@@ -262,7 +300,9 @@ with tab_dash:
 # ═════════════════════════════ Catálogo ══════════════════════════════════════
 with tab_cat:
     st.subheader("Catálogo de productos")
-    cat = _catalogo(V)
+    cat = _catalogo(V, ocultar)
+    if ocultar:
+        st.caption("Promedios, mínimos y máximos excluyen los precios atípicos (casilla en la barra lateral).")
 
     f1, f2 = st.columns([2, 1])
     texto = f1.text_input("Buscar por nombre", placeholder="papa, tomate, leche…")
